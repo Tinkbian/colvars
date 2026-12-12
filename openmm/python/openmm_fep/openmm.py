@@ -362,6 +362,9 @@ def _add_same_partition_electrostatic_correction(
         charge, _sigma, _epsilon = original_particle_params[atom]
         correction.addParticle([charge, 1.0 if atom in grow else 0.0])
     _copy_force_settings(nbforce, correction)
+    # A long-range correction of this 1/r term diverges; OpenMM aborts when it is enabled
+    # (e.g. Amber systems, whose NonbondedForce uses a dispersion correction by default).
+    correction.setUseLongRangeCorrection(False)
     correction.setForceGroup(group_elec)
     if add_grow_group:
         correction.addInteractionGroup(grow, grow)
@@ -438,6 +441,8 @@ def _add_same_partition_electrostatic_lambda_correction(
         charge, _sigma, _epsilon = original_particle_params[atom]
         correction.addParticle([charge, 1.0 if atom in grow else 0.0])
     _copy_force_settings(nbforce, correction)
+    # See _add_same_partition_electrostatic_correction: no long-range correction for 1/r.
+    correction.setUseLongRangeCorrection(False)
     correction.setForceGroup(group_elec)
     if add_grow_group:
         correction.addInteractionGroup(grow, grow)
@@ -515,10 +520,16 @@ def prepare_lambda_abf_system(
             custom_nonbonded.append(force)
     if len(nbforces) != 1:
         raise ValueError("prepare_lambda_abf_system requires exactly one OpenMM NonbondedForce")
-    if custom_nonbonded:
-        raise NotImplementedError(
-            "prepare_lambda_abf_system does not support existing CustomNonbondedForce terms yet"
-        )
+    for force in custom_nonbonded:
+        # OpenMM's Amber reader stores the entire 12-6 potential in a table
+        # when even one off-diagonal LJ coefficient is nonadditive. The A
+        # table stores sqrt(A). Do not silently discard 12-6-4 or other terms.
+        if (not _is_charmm_nbfix_force(force)
+                or "".join(force.getEnergyFunction().split()).rstrip(";") !=
+                "(a/r6)^2-b/r6;r6=r^6;a=acoef(type1,type2);b=bcoef(type1,type2)"
+                or force.getNumTabulatedFunctions() != 2
+                or force.getNumGlobalParameters() or force.getNumInteractionGroups()):
+            raise NotImplementedError("Only the standard OpenMM tabulated 12-6 LJ force is supported")
 
     nbforce = nbforces[0]
     group_elec = _find_free_force_group(new_system)
@@ -575,6 +586,26 @@ def prepare_lambda_abf_system(
             if not _is_nonbonded_exception(nbforce, i, j):
                 nbforce.addException(i, j, 0.0, 1.0, 0.0, True)
                 alch_pme.addException(i, j, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0)
+            for table in custom_nonbonded:
+                _add_custom_exclusion_once(table, i, j)
+
+    for table in custom_nonbonded:
+        shift = float(config.alch_vdw_shift_coeff) * 0.01
+        lam_g = _lambda_schedule_expression("vdw_grow", config, lambda_parameter_name)
+        lam_v = _lambda_schedule_expression("vdw_vanish", config, lambda_parameter_name)
+        table.addGlobalParameter(lambda_parameter_name, 0.0)
+        table.addEnergyParameterDerivative(lambda_parameter_name)
+        table.addPerParticleParameter("is_grow")
+        table.addPerParticleParameter("is_vanish")
+        for i in range(table.getNumParticles()):
+            atom_type, = table.getParticleParameters(i)
+            table.setParticleParameters(i, [atom_type, float(i in grow), float(i in vanish)])
+        table.setEnergyFunction(
+            "s*((acoef(type1,type2)/r6)^2-bcoef(type1,type2)/r6);"
+            f"r6=(r^2+{shift}*(1-s))^3;"
+            f"s=select(is_grow1+is_grow2,{lam_g},select(is_vanish1+is_vanish2,{lam_v},1))"
+        )
+        table.setForceGroup(group_vdw)
 
     nbforce.setForceGroup(group_vdw)
     new_system.addForce(alch_pme)
@@ -593,7 +624,9 @@ def prepare_lambda_abf_system(
     add_env_group = _has_nonexcluded_pair_between(nbforce, alchemical, chemical)
     add_grow_group = _has_nonexcluded_pair_within(nbforce, grow)
     add_vanish_group = _has_nonexcluded_pair_within(nbforce, vanish)
-    if add_env_group or add_grow_group or add_vanish_group:
+    if (add_env_group or add_grow_group or add_vanish_group) and any(
+        _epsilon_value(original_particle_params[i][2]) != 0.0 for i in alchemical
+    ):
         shift_nm2 = float(config.alch_vdw_shift_coeff) * 0.01
         lambda_grow = _lambda_schedule_expression("vdw_grow", config, "lambda_clamped", clamp_lambda=False)
         lambda_vanish = _lambda_schedule_expression("vdw_vanish", config, "lambda_clamped", clamp_lambda=False)

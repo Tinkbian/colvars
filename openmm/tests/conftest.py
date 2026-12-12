@@ -14,7 +14,7 @@ RESIDENT = hasattr(ColvarsForce, "setUseGpu")
 def pytest_ignore_collect(collection_path, config):
     # The other suites exercise resident-only state, diagnostics and device kernels.
     if collection_path.name.startswith("test_") and collection_path.suffix == ".py":
-        return not RESIDENT and collection_path.name != "test_pr979_interface.py"
+        return not RESIDENT and collection_path.name not in ("test_pr979_interface.py", "test_lddm.py")
 
 
 def pytest_addoption(parser):

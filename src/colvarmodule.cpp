@@ -1183,6 +1183,10 @@ int colvarmodule::calc_biases()
 
   bool biases_need_main_thread = false;
   for (bi = biases_active()->begin(); bi != biases_active()->end(); bi++) {
+    // The lambda integrator and ABF must see the same physical force,
+    // independently of bias declaration order and SMP scheduling.
+    error_code |= (*bi)->prepare_lambda_force();
+    if (error_code != COLVARS_OK) return error_code;
     if ((*bi)->replica_share_freq() > 0) {
       // Biases that share data with replicas need read/write access to I/O or MPI
       biases_need_main_thread = true;

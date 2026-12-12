@@ -1126,6 +1126,8 @@ protected:
 public:
   alch_lambda();
   int init_alchemy(int time_step_factor);
+  // calc_value() resets ft from the engine on every evaluation.
+  void add_restraint_force(cvm::real force) { ft.real_value += force; }
   void set_value(colvarvalue const &new_value, bool now) override;
   virtual ~alch_lambda() {}
   virtual void calc_value();

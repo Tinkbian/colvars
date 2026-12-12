@@ -60,6 +60,10 @@ public:
   /// Some implementations may use calc_energy() and calc_forces()
   virtual int update();
 
+  /// Add Hamiltonian contributions to the current alchemical force before
+  /// any adaptive bias reads it. Called serially after all CVs are current.
+  virtual int prepare_lambda_force() { return COLVARS_OK; }
+
   /// Whether evaluate() can recompute this bias without advancing its history.
   /// Backends that request forces several times per MD step must check this
   /// capability; the default deliberately does not call update().

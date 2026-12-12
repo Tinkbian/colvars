@@ -15,6 +15,7 @@
 #include "colvarproxy.h"
 #include "colvarvalue.h"
 #include "colvarbias_restraint.h"
+#include "colvarcomp.h"
 
 
 
@@ -738,6 +739,24 @@ int colvarbias_restraint_harmonic::init(std::string const &conf)
   colvarbias_restraint_centers_moving::init(conf);
   colvarbias_restraint_k_moving::init(conf);
 
+  if (get_keyval(conf, "lambdaColvar", lambda_colvar, std::string(), parse_silent)) {
+    if (!lambda_variable()) {
+      return cvmodule->error("Error: lambdaColvar must name a single alchLambda variable.\n",
+                             COLVARS_INPUT_ERROR);
+    }
+    if (has_moving_parameters() || time_step_factor != 1 || is_enabled(f_cvb_scale_biasing_force)) {
+      return cvmodule->error("Error: lambdaColvar requires fixed centers and force constants, "
+                             "timeStepFactor 1 and no bias force rescaling.\n", COLVARS_INPUT_ERROR);
+    }
+    for (auto *cv : colvars) {
+      if (cv->is_enabled(f_cv_external)) {
+        return cvmodule->error("Error: lambdaColvar cannot scale a restraint on an external variable.\n",
+                               COLVARS_INPUT_ERROR);
+      }
+    }
+    cvmodule->log("Scaling harmonic restraint by 1 - " + lambda_colvar + ".\n");
+  }
+
   cvmodule->cite_feature("Harmonic colvar bias implementation");
 
   for (size_t i = 0; i < num_variables(); i++) {
@@ -749,6 +768,39 @@ int colvarbias_restraint_harmonic::init(std::string const &conf)
   }
 
   return COLVARS_OK;
+}
+
+
+colvar *colvarbias_restraint_harmonic::lambda_variable() const
+{
+  colvar *cv = cvmodule->colvar_by_name(lambda_colvar);
+  if (!cv || !cv->is_enabled(f_cv_single_cvc) ||
+      cv->get_cvcs()[0]->function_type() != "alchLambda") return nullptr;
+  return cv;
+}
+
+
+int colvarbias_restraint_harmonic::prepare_lambda_force()
+{
+  if (lambda_colvar.empty()) return COLVARS_OK;
+  colvar *cv = lambda_variable();
+  if (!cv || !cv->is_enabled()) {
+    return cvmodule->error("Error: inactive or missing lambdaColvar " + lambda_colvar + ".\n",
+                           COLVARS_INPUT_ERROR);
+  }
+  cvm::real const lambda = cv->value().real_value;
+  if (!(lambda >= 0.0 && lambda <= 1.0)) {
+    return cvmodule->error("Error: lambdaColvar must be in [0,1].\n", COLVARS_ERROR);
+  }
+  lambda_scale = 1.0 - lambda;
+  // -d[(1-lambda) U0]/dlambda = +U0, including at lambda = 1.
+  cvm::real energy = 0.0;
+  for (size_t i = 0; i < num_variables(); ++i) {
+    energy += force_k * d_restraint_potential_dk(i);
+  }
+  auto *component = static_cast<colvar::alch_lambda *>(cv->get_cvcs()[0].get());
+  component->add_restraint_force(energy);
+  return cv->collect_cvc_total_forces();
 }
 
 
@@ -775,14 +827,14 @@ int colvarbias_restraint_harmonic::update()
 
 cvm::real colvarbias_restraint_harmonic::restraint_potential(size_t i) const
 {
-  return 0.5 * force_k / (variables(i)->width * variables(i)->width) *
+  return 0.5 * lambda_scale * force_k / (variables(i)->width * variables(i)->width) *
     variables(i)->dist2(variables(i)->value(), colvar_centers[i]);
 }
 
 
 colvarvalue const colvarbias_restraint_harmonic::restraint_force(size_t i) const
 {
-  return -0.5 * force_k / (variables(i)->width * variables(i)->width) *
+  return -0.5 * lambda_scale * force_k / (variables(i)->width * variables(i)->width) *
     variables(i)->dist2_lgrad(variables(i)->value(), colvar_centers[i]);
 }
 

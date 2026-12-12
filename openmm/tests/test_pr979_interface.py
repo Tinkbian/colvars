@@ -121,6 +121,49 @@ abf {
     assert 2 < integrator.getGlobalVariableByName("alpha_control") < 3
 
 
+@pytest.mark.parametrize("prepare", ["fep", "lambda_abf"])
+def test_electrostatic_correction_has_no_long_range_correction(prepare):
+    # Amber systems enable the dispersion correction. It must not be copied onto the
+    # 1/r same-partition electrostatic correction, whose long-range integral diverges
+    # and makes OpenMM abort the process.
+    import openmm_colvars as cv
+    if not hasattr(cv, "AlchemicalPMEForce"):
+        pytest.skip("openmm_fep is provided by the upstream build")
+    from openmm_fep import FEPAtoms, FEPConfig, prepare_fep_system, prepare_lambda_abf_system
+
+    system = mm.System()
+    system.setDefaultPeriodicBoxVectors(mm.Vec3(3, 0, 0), mm.Vec3(0, 3, 0), mm.Vec3(0, 0, 3))
+    nb = mm.NonbondedForce()
+    nb.setNonbondedMethod(mm.NonbondedForce.PME)
+    nb.setCutoffDistance(0.9)
+    nb.setUseDispersionCorrection(True)
+    nb.setPMEParameters(3.2, 24, 24, 24)
+    charges = (0.4, -0.3, -0.1, 0.5, -0.5, 0.0)
+    for q in charges:
+        system.addParticle(12.0)
+        nb.addParticle(q, 0.3, 0.5)
+    system.addForce(nb)
+    config = FEPConfig(alch_atoms=FEPAtoms(grow=(0, 1, 2)), windows=[0.0, 1.0], steps=[1])
+    if prepare == "fep":
+        prepared = prepare_fep_system(system, config)
+    else:
+        prepared = prepare_lambda_abf_system(system, config, colvars_force=None)
+    corrections = [f for f in prepared.system.getForces()
+                   if isinstance(f, mm.CustomNonbondedForce) and "charge1*charge2" in f.getEnergyFunction()]
+    assert corrections
+    assert all(not f.getUseLongRangeCorrection() for f in corrections)
+    vdw = [f for f in prepared.system.getForces()
+           if isinstance(f, mm.CustomNonbondedForce) and "epsilon" in f.getEnergyFunction()]
+    assert all(f.getUseLongRangeCorrection() for f in vdw)
+
+    context = mm.Context(prepared.system, mm.VerletIntegrator(0.001), mm.Platform.getPlatformByName("Reference"))
+    context.setPositions([mm.Vec3(0.2*i, 0.3 + 0.1*(i % 2), 0.4) for i in range(len(charges))])
+    if prepare == "lambda_abf":
+        context.setParameter("lambda", 0.8)
+    energy = context.getState(getEnergy=True).getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole)
+    assert np.isfinite(energy)
+
+
 def test_reference_alchemical_pme():
     import openmm_colvars as cv
     if not hasattr(cv, "AlchemicalPMEForce"):

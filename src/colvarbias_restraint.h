@@ -285,6 +285,7 @@ class colvarbias_restraint_harmonic
 public:
   colvarbias_restraint_harmonic(colvarmodule *cvmodule_in, char const *key);
   virtual int init(std::string const &conf);
+  int prepare_lambda_force() override;
   virtual int update();
   virtual std::string const get_state_params() const;
   virtual int set_state_params(std::string const &conf);
@@ -298,6 +299,11 @@ protected:
   virtual cvm::real restraint_potential(size_t i) const;
   virtual colvarvalue const restraint_force(size_t i) const;
   virtual cvm::real d_restraint_potential_dk(size_t i) const;
+
+private:
+  std::string lambda_colvar;
+  cvm::real lambda_scale = 1.0;
+  colvar *lambda_variable() const;
 };
 
 

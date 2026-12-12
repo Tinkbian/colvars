@@ -1,0 +1,219 @@
+units gromacs
+colvarsTrajFrequency      50
+colvarsRestartFrequency   5000
+indexFile                 ../complex.ndx
+colvar {
+    name eulerTheta
+    eulerTheta {
+        atoms {
+            indexGroup  ligand
+            centerReference    on
+            rotateReference    on
+            centerToOrigin     on
+            enableFitGradients on
+            fittingGroup {
+                indexGroup  protein
+            }
+            refpositionsfile  ../complex.xyz
+         }
+         refpositionsfile  ../complex.xyz
+    }
+}
+colvar {
+    name eulerPhi
+    eulerPhi {
+        atoms {
+            indexGroup  ligand
+            centerReference    on
+            rotateReference    on
+            centerToOrigin     on
+            enableFitGradients on
+            fittingGroup {
+                indexGroup  protein
+            }
+            refpositionsfile  ../complex.xyz
+         }
+         refpositionsfile  ../complex.xyz
+    }
+}
+colvar {
+    name eulerPsi
+    eulerPsi {
+        atoms {
+            indexGroup  ligand
+            centerReference    on
+            rotateReference    on
+            centerToOrigin     on
+            enableFitGradients on
+            fittingGroup {
+                indexGroup  protein
+            }
+            refpositionsfile  ../complex.xyz
+         }
+         refpositionsfile  ../complex.xyz
+    }
+}
+colvar {
+    name polarTheta
+    customFunction acos(-sin(t / 180 * 3.1415926) * sin(p / 180 * 3.1415926)) * 180 / 3.1415926
+    polarTheta {
+        name        t
+        atoms {
+            indexGroup  ligand
+            centerReference    on
+            rotateReference    on
+            centerToOrigin     on
+            fittingGroup {
+                indexGroup  protein
+            }
+            refpositionsfile  ../complex.xyz
+         }
+    }
+    polarPhi {
+        name        p
+        atoms {
+            indexGroup  ligand
+            centerReference    on
+            rotateReference    on
+            centerToOrigin     on
+            fittingGroup {
+                indexGroup  protein
+            }
+            refpositionsfile  ../complex.xyz
+         }
+    }
+}
+colvar {
+    name polarPhi
+    customFunction atan2(cos(t / 180 * 3.1415926), cos(p / 180 * 3.1415926) * sin(t / 180 * 3.1415926)) * 180 / 3.1415926
+    period  360
+    wrapAround 0.0
+    polarTheta {
+        name        t
+        atoms {
+            indexGroup  ligand
+            centerReference    on
+            rotateReference    on
+            centerToOrigin     on
+            fittingGroup {
+                indexGroup  protein
+            }
+            refpositionsfile  ../complex.xyz
+         }
+    }
+    polarPhi {
+        name        p
+        atoms {
+            indexGroup  ligand
+            centerReference    on
+            rotateReference    on
+            centerToOrigin     on
+            fittingGroup {
+                indexGroup  protein
+            }
+            refpositionsfile  ../complex.xyz
+         }
+    }
+}
+colvar {
+    name    r
+    distance {
+        forceNoPBC       yes
+        group1 {
+            indexGroup  reference
+        }
+        group2 {
+            indexGroup  ligand
+        }
+    }
+}
+harmonic {
+    colvars eulerTheta
+    centers -1.5
+    forceConstant 0.1404484851984282
+}
+harmonic {
+    colvars eulerPhi
+    centers 5.5
+    forceConstant 0.09840078862211817
+}
+harmonic {
+    colvars eulerPsi
+    centers -3.5
+    forceConstant 0.1667200296854334
+}
+harmonic {
+    colvars polarTheta
+    centers 98.5
+    forceConstant 1.397952005582316
+}
+harmonic {
+    colvars polarPhi
+    centers -12.5
+    forceConstant 0.9965186315569643
+}
+harmonic {
+    colvars r
+    centers 1.245
+    forceConstant 2248.794171658538
+}
+colvar {
+  name translation
+  distance {
+    group1 {
+      indexGroup  protein
+    }
+    group2 {
+      dummyAtom (-0.01529715359210968, 0.005991747230291367, 0.004707873985171318)
+    }
+  }
+}
+harmonic {
+    colvars translation
+    centers 0
+    forceConstant 41840
+}
+
+colvar {
+  name orientation
+  orientation {
+    atoms {
+      indexGroup  protein
+    }
+    refPositionsFile   ../complex.xyz
+  }
+}
+harmonic {
+    colvars orientation
+    centers (1, 0, 0, 0)
+    forceConstant 8368
+}
+
+colvar {
+    name l
+    lowerBoundary 0
+    upperBoundary 1
+    reflectingLowerBoundary
+    reflectingUpperBoundary
+    width 0.02
+    extendedLagrangian on
+    extendedMass 150000
+    extendedLangevinDamping 1000
+    subtractAppliedForce
+    alchLambda {
+    }
+}
+abf {
+    colvars  l
+    FullSamples    40
+    minSamples   0
+    historyfreq    10000
+}
+metadynamics {
+    colvars     l
+    hillWidth   3.0
+    hillWeight  0.4
+    newHillFrequency 100
+    wellTempered  on
+    biasTemperature   4000
+}
