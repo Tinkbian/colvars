@@ -33,6 +33,35 @@ The two example templates use the same restraints and different sampling
 settings. The faster settings in `estimate/fast/` are exploratory.
 Check the PME grid, soft-core settings and atom selections for your system.
 
+## Optional CUDA optimizations
+
+Build the upstream backend with `-DOPENMM_COLVARS_ENABLE_CUDA_KERNELS=ON`.
+The CUDA driver library is required at link time. The plugin transfers the
+selected Colvars atoms and reduces the lambda derivative on the GPU.
+The CV and bias calculations still run on the CPU.
+
+To enable the optional PME optimizations, set these variables before
+starting the driver in the same shell.
+
+```bash
+export OPENMM_LABF_PME_REUSE=1
+export OPENMM_LABF_CACHE_Q=1
+export OPENMM_LABF_SHORT_PME=1
+```
+
+`PME_REUSE` shares charges and their lambda derivatives with the direct
+space kernel. It applies to mixed-precision CUDA PME with an electrostatic
+lambda start of 0 or 0.5 and zero Lennard-Jones epsilon at both particle
+endpoints in this force. Separate Lennard-Jones terms remain active.
+`CACHE_Q` updates the block-aligned range containing the changing charges
+and retains the original summation order. `SHORT_PME` skips redundant
+grid indexing and buffer clears. Both require `PME_REUSE`.
+
+All three options default to off. For a baseline run, unset the variables
+and start a fresh process. The combination was tested on one GPU with
+one `AlchemicalPMEForce`. Check energies, forces and lambda derivatives
+at matching coordinates before using it with another system.
+
 ## Short checks
 
 Supply matching OpenMM NPT states with positions, velocities and box vectors

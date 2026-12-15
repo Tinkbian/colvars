@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <memory>
@@ -19,6 +21,7 @@
 #include <vector>
 
 #ifdef OPENMM_COLVARS_ENABLE_CUDA_KERNELS
+#include "CudaColvarsInput.h"
 
 #if __has_include("CudaArray.h")
 #include "CudaArray.h"
@@ -204,7 +207,12 @@ KERNEL void spreadAlchemicalPMECharge(
     real3 data[PME_ORDER];
     const real scale = RECIP((real) (PME_ORDER-1));
     for (int i = GLOBAL_ID; i < NUM_ATOMS*PME_ORDER; i += GLOBAL_SIZE) {
+#ifdef ALCH_SHORT_PME
+        // No sorting pass is used. Only the identity x component is consumed.
+        int atom = i/PME_ORDER;
+#else
         int atom = pmeAtomGridIndex[i/PME_ORDER].x;
+#endif
         int originalAtom = atomIndex[atom];
         real4 pos = posq[atom];
         const real charge = (real) charges[originalAtom]*EPSILON_FACTOR;
@@ -357,7 +365,19 @@ KERNEL void computeAlchemicalPMEChargesAndScalarTerms(
     real selfDerivative = 0;
     real totalCharge = 0;
     real totalDCharge = 0;
+#ifdef ALCH_CACHE_Q
+    // Keep q^2 and net charge in the original per-thread order (including
+    // constant atoms). Only the interval with variable charges needs writes.
+    #pragma unroll 16
+    for (int atom = thread; atom < ALCH_DQ_FIRST; atom += ALCH_Q_STRIDE) {
+        const real q = charges[atom];
+        selfEnergy += q*q;
+        totalCharge += q;
+    }
+    for (int atom = thread + ALCH_DQ_FIRST; atom < ALCH_Q_NEXT && atom < NUM_ATOMS; atom += ALCH_Q_STRIDE) {
+#else
     for (int atom = thread; atom < NUM_ATOMS; atom += blockDim.x) {
+#endif
         const ParticleParam params = particleParams[atom];
         real charge = 0;
         real dCharge = 0;
@@ -370,6 +390,16 @@ KERNEL void computeAlchemicalPMEChargesAndScalarTerms(
         totalCharge += charge;
         totalDCharge += dCharge;
     }
+#ifdef ALCH_CACHE_Q
+    // With a constant stride, the compiler can issue independent global
+    // loads in batches before accumulating this lane's terms in order.
+    #pragma unroll 32
+    for (int atom = thread + ALCH_Q_NEXT; atom < NUM_ATOMS; atom += ALCH_Q_STRIDE) {
+        const real q = charges[atom];
+        selfEnergy += q*q;
+        totalCharge += q;
+    }
+#endif
     selfEnergyBuffer[thread] = selfEnergy;
     selfDerivativeBuffer[thread] = selfDerivative;
     totalChargeBuffer[thread] = totalCharge;
@@ -412,12 +442,19 @@ KERNEL void interpolateAlchemicalPMEForceAndDerivative(
         GLOBAL const int* RESTRICT atomIndex,
         GLOBAL const real* RESTRICT charges,
         int includeForces,
-        GLOBAL real* RESTRICT chargeDerivatives) {
+        GLOBAL real* RESTRICT chargeDerivatives,
+        GLOBAL const real* RESTRICT dCharges,
+        GLOBAL real2* RESTRICT pairData) {
     real3 data[PME_ORDER];
     real3 ddata[PME_ORDER];
     const real scale = RECIP((real) (PME_ORDER-1));
     for (int i = GLOBAL_ID; i < NUM_ATOMS; i += GLOBAL_SIZE) {
+#ifdef ALCH_SHORT_PME
+        // No sorting pass is used. Only the identity x component is consumed.
+        int atom = i;
+#else
         int atom = pmeAtomGridIndex[i].x;
+#endif
         int originalAtom = atomIndex[atom];
         real3 force = make_real3(0);
         real derivative = 0;
@@ -485,6 +522,10 @@ KERNEL void interpolateAlchemicalPMEForceAndDerivative(
             ATOMIC_ADD(&forceBuffers[atom+2*PADDED_NUM_ATOMS], (mm_ulong) realToFixedPoint(forceZ));
         }
         chargeDerivatives[originalAtom] = derivative*EPSILON_FACTOR;
+#ifdef ALCH_REUSE_CHARGES
+        // The direct nonbonded kernel indexes by the current, reordered CUDA slot.
+        pairData[atom] = make_real2(charges[originalAtom], dCharges[originalAtom]);
+#endif
     }
 }
 
@@ -495,7 +536,9 @@ KERNEL void reduceAlchemicalPMEReciprocalDerivative(
     extern __shared__ mixed derivTempBuffer[];
     const int thread = threadIdx.x;
     mixed derivative = 0;
-    for (int atom = thread; atom < NUM_ATOMS; atom += blockDim.x)
+    // Keep the original lane assignment and summation order. Outside this
+    // interval both endpoint charges are identical, so dq/dlambda is zero.
+    for (int atom = thread + ALCH_DQ_FIRST; atom < ALCH_DQ_END; atom += blockDim.x)
         derivative += (mixed) chargeDerivatives[atom]*dCharges[atom];
     derivTempBuffer[thread] = derivative;
     __syncthreads();
@@ -555,9 +598,9 @@ private:
 
 class AlchemicalPMEDerivativeParameterMirror final : public ComputeContext::ForcePostComputation {
 public:
-    AlchemicalPMEDerivativeParameterMirror(ContextImpl& context,
+    AlchemicalPMEDerivativeParameterMirror(ContextImpl& context, CudaContext& cuda,
                                            const AlchemicalPMEForce& force)
-        : context_(context),
+        : context_(context), cuda_(cuda),
           lambdaParameterName_(force.getLambdaParameterName()),
           derivativeParameterName_(force.getLambdaDerivativeParameterName()),
           forceGroupFlag_(std::uint32_t{1} << static_cast<unsigned>(force.getForceGroup()))
@@ -574,23 +617,42 @@ public:
             return 0.0;
         }
 
+        // The caller will recalculate invalid forces. Never publish a stale derivative.
+        if (!cuda_.getForcesValid()) return 0.0;
         auto& parameters = const_cast<std::map<std::string, double>&>(context_.getParameters());
         auto derivativeParameter = parameters.find(derivativeParameterName_);
         if (derivativeParameter == parameters.end()) {
             return 0.0;
         }
 
+        // No intervening post-computation may modify forces or derivatives.
+        // Keep the mirror working independently for partial force groups,
+        // non-Colvars systems or other ordering of post-computations.
+        CudaColvarsInput* next = nullptr;
+        auto& post = cuda_.getPostComputations();
+        if (post.size() >= 2 && post[post.size()-2] == this) {
+            next = dynamic_cast<CudaColvarsInput*>(post.back());
+            if (next && !next->stageForMirror(groups, lambdaParameterName_, derivativeParameterName_))
+                next = nullptr;
+        }
+        double reduced;
+        if (next && next->getReducedDerivative(reduced)) {
+            derivativeParameter->second = reduced;
+            return 0.0;
+        }
         std::map<std::string, double> derivatives;
         context_.getEnergyParameterDerivatives(derivatives);
         const auto derivative = derivatives.find(lambdaParameterName_);
         if (derivative != derivatives.end()) {
             derivativeParameter->second = derivative->second;
+            if (next) next->receiveDerivative(derivative->second);
         }
         return 0.0;
     }
 
 private:
     ContextImpl& context_;
+    CudaContext& cuda_;
     std::string lambdaParameterName_;
     std::string derivativeParameterName_;
     std::uint32_t forceGroupFlag_;
@@ -644,7 +706,7 @@ public:
         cu_ = data->contexts[0];
         cu_->setAsCurrent();
         cu_->addForce(new AlchemicalPMEForceInfo(force));
-        cu_->addPostComputation(new AlchemicalPMEDerivativeParameterMirror(context, force));
+        cu_->addPostComputation(new AlchemicalPMEDerivativeParameterMirror(context, *cu_, force));
         cu_->addEnergyParameterDerivative(force.getLambdaParameterName());
         lambdaGlobalParamIndex_ = cu_->registerGlobalParam(force.getLambdaParameterName());
         const auto& derivativeNames = cu_->getEnergyParamDerivNames();
@@ -664,11 +726,44 @@ public:
         AlchemicalPME::buildExceptionDeviceParameters(force, exceptionParams);
         initializeDeviceParameters(particleParams);
         initializeUtilityParameters(particleParams, exceptionParams);
-        registerUtilityInteractions(context, force);
-
         threadBlockSize_ = std::min(256, cu_->getMaxThreadBlockSize());
-
         std::map<std::string, std::string> defines;
+        const char* flag = std::getenv("OPENMM_LABF_PME_REUSE");
+        const double start = force.getElectrostaticLambdaStart();
+        // Match the original direct-space schedule exactly. This specialization
+        // only applies to electrostatic-only PME with LJ handled separately.
+        reuseCharges_ = flag && std::strcmp(flag, "1") == 0 && cu_->getUseMixedPrecision() &&
+            force.getNonbondedMethod() == AlchemicalPMEForce::PME && (start == 0.0 || start == 0.5) &&
+            std::all_of(particleParams.begin(), particleParams.end(), [](const auto& p) {
+                return p.epsilon0 == 0.0 && p.epsilonDelta == 0.0;
+            });
+        const bool cacheCharges = reuseCharges_ && enabled("OPENMM_LABF_CACHE_Q");
+        shortWorkspace_ = reuseCharges_ && enabled("OPENMM_LABF_SHORT_PME");
+        if (cacheCharges) {
+            defines["ALCH_CACHE_Q"] = "1";
+            defines["ALCH_Q_STRIDE"] = std::to_string(threadBlockSize_);
+        }
+        if (shortWorkspace_)
+            defines["ALCH_SHORT_PME"] = "1";
+        int first = 0, end = numAtoms_;
+        if (reuseCharges_) {
+            defines["ALCH_REUSE_CHARGES"] = "1";
+            pairData_.initialize<float2>(*cu_, cu_->getPaddedNumAtoms(), "alchemicalPMEPairs");
+            cu_->clearBuffer(pairData_);
+            while (first < end && particleParams[first].chargeDelta == 0.0) ++first;
+            while (end > first && particleParams[end-1].chargeDelta == 0.0) --end;
+            if (first == end) first = end = 0;
+            first = first/threadBlockSize_*threadBlockSize_;
+        }
+        defines["ALCH_DQ_FIRST"] = std::to_string(first);
+        defines["ALCH_DQ_END"] = std::to_string(end);
+        if (cacheCharges) {
+            // The last block may contain atoms with unchanged charge. Refresh
+            // those too so all threads resume the suffix at the same offset.
+            const int next = ((end+threadBlockSize_-1)/threadBlockSize_)*threadBlockSize_;
+            defines["ALCH_Q_NEXT"] = std::to_string(next);
+        }
+        registerUtilityInteractions(context, force);
         defines["PADDED_NUM_ATOMS"] = std::to_string(cu_->getPaddedNumAtoms());
         double alpha = 1.0;
         int nx = 1, ny = 1, nz = 1;
@@ -695,6 +790,14 @@ public:
         module_ = cu_->createModule(cudaSource, defines);
         if (force.getNonbondedMethod() == AlchemicalPMEForce::PME) {
             initializePme(force);
+            if (cacheCharges) {
+                // Charges are indexed by original particle ID, independent of CUDA sorting.
+                std::vector<float> q(numAtoms_);
+                for (int i = 0; i < numAtoms_; ++i)
+                    q[i] = static_cast<float>(particleParams[i].charge0);
+                pmeCharges_.upload(q);
+                cu_->clearBuffer(pmeDCharges_);
+            }
         }
     }
 
@@ -753,6 +856,14 @@ private:
     CudaArray pmeCharges_;
     CudaArray pmeDCharges_;
     CudaArray pmeChargeDerivatives_;
+    CudaArray pairData_;
+    bool reuseCharges_ = false;
+    bool shortWorkspace_ = false;
+
+    static bool enabled(const char* name) {
+        const char* value = std::getenv(name);
+        return value && std::strcmp(value, "1") == 0;
+    }
     CudaArray pmeEnergyBuffer_;
     CudaArray pmeScalarBuffer_;
     FFT3D pmeFft_;
@@ -801,10 +912,12 @@ private:
         pmeChargeDerivatives_.initialize(*cu_, std::max(1, numAtoms_), realSize, "alchemicalPMEChargeDerivatives");
         pmeEnergyBuffer_.initialize(*cu_, pmeWorkSize_, mixedSize, "alchemicalPMEPmeEnergy");
         pmeScalarBuffer_.initialize(*cu_, 3, mixedSize, "alchemicalPMEPmeScalarTerms");
-        cu_->addAutoclearBuffer(pmeGrid1_);
-        cu_->addAutoclearBuffer(pmeGrid2_);
-        cu_->addAutoclearBuffer(pmeChargeDerivatives_);
-        cu_->addAutoclearBuffer(pmeEnergyBuffer_);
+        if (!shortWorkspace_) {
+            cu_->addAutoclearBuffer(pmeGrid1_);
+            cu_->addAutoclearBuffer(pmeGrid2_);
+            cu_->addAutoclearBuffer(pmeChargeDerivatives_);
+            cu_->addAutoclearBuffer(pmeEnergyBuffer_);
+        }
         pmeFft_ = cu_->createFFT(pmeGridSizeX_, pmeGridSizeY_, pmeGridSizeZ_, true);
 
         uploadBsplineModuli(pmeGridSizeX_, pmeBsplineModuliX_);
@@ -913,10 +1026,17 @@ private:
 
     void executeGpuPmeReciprocal(double lambda, bool includeForces, bool includeEnergy) {
         cu_->clearBuffer(pmeGrid1_);
-        cu_->clearBuffer(pmeGrid2_);
-        cu_->clearBuffer(pmeChargeDerivatives_);
-        cu_->clearBuffer(pmeEnergyBuffer_);
-        cu_->clearBuffer(pmeScalarBuffer_);
+        if (!shortWorkspace_) {
+            cu_->clearBuffer(pmeGrid2_);
+            cu_->clearBuffer(pmeChargeDerivatives_);
+            cu_->clearBuffer(pmeEnergyBuffer_);
+            cu_->clearBuffer(pmeScalarBuffer_);
+        }
+        // The FFT and per-atom kernels fully overwrite their outputs.
+        // The energy kernel may launch fewer lanes than pmeWorkSize_; retain
+        // a clear of the entire energy buffer whenever it is consumed.
+        else if (includeEnergy)
+            cu_->clearBuffer(pmeEnergyBuffer_);
         void* boxSize = cu_->getPeriodicBoxSizePointer();
         void* invBoxSize = cu_->getInvPeriodicBoxSizePointer();
         void* boxX = cu_->getPeriodicBoxVecXPointer();
@@ -952,13 +1072,15 @@ private:
         };
         cu_->executeKernel(pmeChargeAndScalarKernel_, argsCharges, threadBlockSize_, threadBlockSize_,
                            4*threadBlockSize_*realSize);
-        void* argsIndex[] = {
-            &cu_->getPosq().getDevicePointer(),
-            &pmeAtomGridIndex_.getDevicePointer(),
-            boxSize, invBoxSize, boxX, boxY, boxZ,
-            recipArgs.xPointer(), recipArgs.yPointer(), recipArgs.zPointer()
-        };
-        cu_->executeKernel(pmeGridIndexKernel_, argsIndex, numAtoms_, threadBlockSize_);
+        if (!shortWorkspace_) {
+            void* argsIndex[] = {
+                &cu_->getPosq().getDevicePointer(),
+                &pmeAtomGridIndex_.getDevicePointer(),
+                boxSize, invBoxSize, boxX, boxY, boxZ,
+                recipArgs.xPointer(), recipArgs.yPointer(), recipArgs.zPointer()
+            };
+            cu_->executeKernel(pmeGridIndexKernel_, argsIndex, numAtoms_, threadBlockSize_);
+        }
         void* argsSpread[] = {
             &cu_->getPosq().getDevicePointer(),
             &pmeGrid1_.getDevicePointer(),
@@ -994,6 +1116,7 @@ private:
         cu_->executeKernel(pmeConvolutionKernel_, argsConvolution, pmeGridSizeX_*pmeGridSizeY_*pmeGridSizeZ_, threadBlockSize_);
         pmeFft_->execFFT(pmeGrid2_, pmeGrid1_, false);
         int includeForcesInt = includeForces ? 1 : 0;
+        CUdeviceptr pairPtr = reuseCharges_ ? pairData_.getDevicePointer() : 0;
         void* argsInterpolate[] = {
             &cu_->getPosq().getDevicePointer(),
             &cu_->getForce().getDevicePointer(),
@@ -1004,7 +1127,9 @@ private:
             &cu_->getAtomIndexArray().getDevicePointer(),
             &pmeCharges_.getDevicePointer(),
             &includeForcesInt,
-            &pmeChargeDerivatives_.getDevicePointer()
+            &pmeChargeDerivatives_.getDevicePointer(),
+            &pmeDCharges_.getDevicePointer(),
+            &pairPtr
         };
         cu_->executeKernel(pmeInterpolateKernel_, argsInterpolate, numAtoms_, threadBlockSize_);
         void* argsDeriv[] = {
@@ -1029,7 +1154,8 @@ private:
             &lambdaDerivativeIndex_,
             &includeEnergyInt
         };
-        cu_->executeKernel(pmeFinishKernel_, argsFinish, energyBufferSize, threadBlockSize_);
+        cu_->executeKernel(pmeFinishKernel_, argsFinish,
+                           shortWorkspace_ && !includeEnergy ? 1 : energyBufferSize, threadBlockSize_);
     }
 
     struct Real4Args {
@@ -1294,36 +1420,43 @@ private:
         }
         std::string source;
         source += usesCutoff ? "if (atom1 < NUM_ATOMS && atom2 < NUM_ATOMS && r2 > 0 && r2 < (real) "+realLiteral(cutoff2)+") {\n" : "if (atom1 < NUM_ATOMS && atom2 < NUM_ATOMS && r2 > 0) {\n";
-        source += "const real alchLambda = alchemicalPMEUtilityGlobals["+std::to_string(lambdaGlobalParamIndex_)+"];\n";
-        source += "const real alchElecStart = (real) "+realLiteral(owner_->getElectrostaticLambdaStart())+";\n";
-        source += "const int alchAtom1 = alchemicalPMEAtomIndex[atom1];\n";
-        source += "const int alchAtom2 = alchemicalPMEAtomIndex[atom2];\n";
-        source += "unsigned int alchIncludeInteraction = !isExcluded;\n";
-        source += "if (alchIncludeInteraction) {\n";
-        source += "const real4 alchemicalPMEUtilityParticleParams11 = alchemicalPMEUtilityParticleParams1[alchAtom1];\n";
-        source += "const real4 alchemicalPMEUtilityParticleParams12 = alchemicalPMEUtilityParticleParams1[alchAtom2];\n";
-        source += "const real4 alchemicalPMEUtilityParticleParams21 = alchemicalPMEUtilityParticleParams2[alchAtom1];\n";
-        source += "const real4 alchemicalPMEUtilityParticleParams22 = alchemicalPMEUtilityParticleParams2[alchAtom2];\n";
-        source += "real alchActive = (alchElecStart <= 0 ? alchLambda : (alchLambda-alchElecStart)/(1-alchElecStart));\n";
-        source += "alchActive = (alchActive < 0 ? 0 : (alchActive > 1 ? 1 : alchActive));\n";
-        source += "real alchDActive = (alchElecStart <= 0 ? 1 : ((alchLambda <= alchElecStart || alchLambda >= 1) ? 0 : RECIP(1-alchElecStart)));\n";
-        source += "real qi = 0;\n";
-        source += "real dqi = 0;\n";
-        source += electrostaticInterpolationSource("qi", "dqi", "alchemicalPMEUtilityParticleParams11.x",
-                                                   "alchemicalPMEUtilityParticleParams11.y",
-                                                   "alchLambda", "alchElecStart");
-        source += "real qj = 0;\n";
-        source += "real dqj = 0;\n";
-        source += electrostaticInterpolationSource("qj", "dqj", "alchemicalPMEUtilityParticleParams12.x",
-                                                   "alchemicalPMEUtilityParticleParams12.y",
-                                                   "alchLambda", "alchElecStart");
-        source += "real sigmaI = alchemicalPMEUtilityParticleParams11.z + alchLambda*alchemicalPMEUtilityParticleParams11.w;\n";
-        source += "real sigmaJ = alchemicalPMEUtilityParticleParams12.z + alchLambda*alchemicalPMEUtilityParticleParams12.w;\n";
-        source += "real dSigma = 0.5f*(alchemicalPMEUtilityParticleParams11.w + alchemicalPMEUtilityParticleParams12.w);\n";
-        source += "real epsilonI = alchemicalPMEUtilityParticleParams21.x + alchLambda*alchemicalPMEUtilityParticleParams21.y;\n";
-        source += "real epsilonJ = alchemicalPMEUtilityParticleParams22.x + alchLambda*alchemicalPMEUtilityParticleParams22.y;\n";
-        source += "real dEpsilonI = alchemicalPMEUtilityParticleParams21.y;\n";
-        source += "real dEpsilonJ = alchemicalPMEUtilityParticleParams22.y;\n";
+        if (reuseCharges_) {
+            source += "if (!isExcluded) {\n";
+            source += "const real qi = labfPair1.x, dqi = labfPair1.y;\n";
+            source += "const real qj = labfPair2.x, dqj = labfPair2.y;\n";
+        }
+        else {
+            source += "const real alchLambda = alchemicalPMEUtilityGlobals["+std::to_string(lambdaGlobalParamIndex_)+"];\n";
+            source += "const real alchElecStart = (real) "+realLiteral(owner_->getElectrostaticLambdaStart())+";\n";
+            source += "const int alchAtom1 = alchemicalPMEAtomIndex[atom1];\n";
+            source += "const int alchAtom2 = alchemicalPMEAtomIndex[atom2];\n";
+            source += "unsigned int alchIncludeInteraction = !isExcluded;\n";
+            source += "if (alchIncludeInteraction) {\n";
+            source += "const real4 alchemicalPMEUtilityParticleParams11 = alchemicalPMEUtilityParticleParams1[alchAtom1];\n";
+            source += "const real4 alchemicalPMEUtilityParticleParams12 = alchemicalPMEUtilityParticleParams1[alchAtom2];\n";
+            source += "const real4 alchemicalPMEUtilityParticleParams21 = alchemicalPMEUtilityParticleParams2[alchAtom1];\n";
+            source += "const real4 alchemicalPMEUtilityParticleParams22 = alchemicalPMEUtilityParticleParams2[alchAtom2];\n";
+            source += "real alchActive = (alchElecStart <= 0 ? alchLambda : (alchLambda-alchElecStart)/(1-alchElecStart));\n";
+            source += "alchActive = (alchActive < 0 ? 0 : (alchActive > 1 ? 1 : alchActive));\n";
+            source += "real alchDActive = (alchElecStart <= 0 ? 1 : ((alchLambda <= alchElecStart || alchLambda >= 1) ? 0 : RECIP(1-alchElecStart)));\n";
+            source += "real qi = 0;\n";
+            source += "real dqi = 0;\n";
+            source += electrostaticInterpolationSource("qi", "dqi", "alchemicalPMEUtilityParticleParams11.x",
+                                                       "alchemicalPMEUtilityParticleParams11.y",
+                                                       "alchLambda", "alchElecStart");
+            source += "real qj = 0;\n";
+            source += "real dqj = 0;\n";
+            source += electrostaticInterpolationSource("qj", "dqj", "alchemicalPMEUtilityParticleParams12.x",
+                                                       "alchemicalPMEUtilityParticleParams12.y",
+                                                       "alchLambda", "alchElecStart");
+            source += "real sigmaI = alchemicalPMEUtilityParticleParams11.z + alchLambda*alchemicalPMEUtilityParticleParams11.w;\n";
+            source += "real sigmaJ = alchemicalPMEUtilityParticleParams12.z + alchLambda*alchemicalPMEUtilityParticleParams12.w;\n";
+            source += "real dSigma = 0.5f*(alchemicalPMEUtilityParticleParams11.w + alchemicalPMEUtilityParticleParams12.w);\n";
+            source += "real epsilonI = alchemicalPMEUtilityParticleParams21.x + alchLambda*alchemicalPMEUtilityParticleParams21.y;\n";
+            source += "real epsilonJ = alchemicalPMEUtilityParticleParams22.x + alchLambda*alchemicalPMEUtilityParticleParams22.y;\n";
+            source += "real dEpsilonI = alchemicalPMEUtilityParticleParams21.y;\n";
+            source += "real dEpsilonJ = alchemicalPMEUtilityParticleParams22.y;\n";
+        }
         source += "real chargeProd = qi*qj;\n";
         source += "real dChargeProd = dqi*qj + qi*dqj;\n";
         source += "real invR2 = invR*invR;\n";
@@ -1352,6 +1485,10 @@ private:
                 source += derivVariable+" += interactionScale*(real) "+realLiteral(AlchemicalPME::CoulombConstant)+"*dChargeProd*invR;\n";
                 source += "dEdR += prefactor*invR2*invR;\n";
             }
+        }
+        if (reuseCharges_) {
+            source += "}\n}\n";
+            return source;
         }
         source += "real sigma = 0.5f*(sigmaI + sigmaJ);\n";
         source += "real epsilon = SQRT(epsilonI*epsilonJ);\n";
@@ -1487,16 +1624,21 @@ private:
         }
 
         auto& nonbonded = cu_->getNonbondedUtilities();
-        nonbonded.addArgument(ComputeParameterInfo(utilityParticleParams1_, "alchemicalPMEUtilityParticleParams1",
-                                                   "real", 4));
-        nonbonded.addArgument(ComputeParameterInfo(utilityParticleParams2_, "alchemicalPMEUtilityParticleParams2",
-                                                   "real", 4));
-        nonbonded.addArgument(ComputeParameterInfo(cu_->getAtomIndexArray(), "alchemicalPMEAtomIndex",
-                                                   "int", 1, false));
-        nonbonded.addArgument(ComputeParameterInfo(cu_->getGlobalParamValues(), "alchemicalPMEUtilityGlobals",
-                                                   "real", 1));
-        nonbonded.addArgument(ComputeParameterInfo(utilityBoxVectors_, "alchemicalPMEUtilityBoxVectors", "real", 4,
-                                                   false));
+        if (reuseCharges_) {
+            nonbonded.addParameter(ComputeParameterInfo(pairData_, "labfPair", "real", 2));
+        }
+        else {
+            nonbonded.addArgument(ComputeParameterInfo(utilityParticleParams1_, "alchemicalPMEUtilityParticleParams1",
+                                                       "real", 4));
+            nonbonded.addArgument(ComputeParameterInfo(utilityParticleParams2_, "alchemicalPMEUtilityParticleParams2",
+                                                       "real", 4));
+            nonbonded.addArgument(ComputeParameterInfo(cu_->getAtomIndexArray(), "alchemicalPMEAtomIndex",
+                                                       "int", 1, false));
+            nonbonded.addArgument(ComputeParameterInfo(cu_->getGlobalParamValues(), "alchemicalPMEUtilityGlobals",
+                                                       "real", 1));
+            nonbonded.addArgument(ComputeParameterInfo(utilityBoxVectors_, "alchemicalPMEUtilityBoxVectors", "real", 4,
+                                                       false));
+        }
         const std::string nonbondedDeriv = nonbonded.addEnergyParameterDerivative(force.getLambdaParameterName());
         const bool usesCutoff = force.getNonbondedMethod() != AlchemicalPMEForce::NoCutoff;
         const bool usesPeriodic = force.usesPeriodicBoundaryConditions();

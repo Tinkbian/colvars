@@ -965,7 +965,8 @@ int colvarproxy_openmm::run_colvar_gradient_callback(std::string const&,
                            COLVARS_NOT_IMPLEMENTED);
 }
 
-int colvarproxy_openmm::updateInput(ContextImpl& context, const std::vector<Vec3>& positions)
+int colvarproxy_openmm::updateInput(ContextImpl& context, const std::vector<Vec3>& positions,
+                                    const double* selectedTotals, const double* lambdaDerivative)
 {
     currentContext_ = &context;
     biasEnergy_ = 0.0;
@@ -978,15 +979,21 @@ int colvarproxy_openmm::updateInput(ContextImpl& context, const std::vector<Vec3
     }
     updatePbc(context);
     updatePositions(positions);
-    captureLambdaDerivative(context);
-    updateTotalForces(context);
+    if (lambdaDerivative != nullptr) {
+        currentLambdaDerivative_ = *lambdaDerivative;
+        currentLambdaDerivativeValid_ = true;
+    } else {
+        captureLambdaDerivative(context);
+    }
+    updateTotalForces(context, selectedTotals);
 
     auto& appliedForces = *(modify_atom_applied_forces());
     std::fill(appliedForces.begin(), appliedForces.end(), cvm::rvector(0.0, 0.0, 0.0));
     return COLVARS_OK;
 }
 
-double colvarproxy_openmm::calculate(ContextImpl& context, const std::vector<Vec3>& positions)
+double colvarproxy_openmm::calculate(ContextImpl& context, const std::vector<Vec3>& positions,
+                                     const double* selectedTotals, const double* lambdaDerivative)
 {
     if (!isInitialized_) {
         initializeColvars();
@@ -1030,7 +1037,7 @@ double colvarproxy_openmm::calculate(ContextImpl& context, const std::vector<Vec
         return cachedBiasEnergy_;
     }
 
-    int errorCode = updateInput(context, positions);
+    int errorCode = updateInput(context, positions, selectedTotals, lambdaDerivative);
     errorCode |= cvmodule->calc();
     // OpenMM can re-evaluate forces within a single integrator step.
     // Publish lambda back to the Context only on the first evaluation of that step.
@@ -1313,12 +1320,19 @@ void colvarproxy_openmm::updatePositions(const std::vector<Vec3>& positions)
     }
 }
 
-void colvarproxy_openmm::updateTotalForces(ContextImpl& context)
+void colvarproxy_openmm::updateTotalForces(ContextImpl& context, const double* selectedTotals)
 {
     if (!total_force_requested) {
         return;
     }
 
+    if (selectedTotals != nullptr || atoms_ids.empty()) {
+        auto& totals = *modify_atom_total_forces();
+        for (size_t i = 0; i < atoms_ids.size(); ++i)
+            totals[i] = cvm::rvector(selectedTotals[3*i], selectedTotals[3*i+1], selectedTotals[3*i+2]);
+        set_total_forces_valid();
+        return;
+    }
     context.getForces(systemForceBuffer_);
     if (systemForceBuffer_.size() != static_cast<size_t>(system_.getNumParticles())) {
         set_total_forces_invalid();

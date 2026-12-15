@@ -350,7 +350,12 @@ target_include_directories(OpenMMColvars
 target_link_libraries(OpenMMColvars PUBLIC OpenMM::OpenMM)
 target_link_libraries(OpenMMColvars PRIVATE ${OPENMM_COLVARS_LEPTON_LIBRARIES})
 if (OPENMM_COLVARS_ENABLE_CUDA_KERNELS)
-    target_link_libraries(OpenMMColvars PRIVATE "${OPENMM_CUDA_LIBRARY}")
+    # The upstream compact transfer path uses the driver for page-locked buffers.
+    find_library(OPENMM_COLVARS_CUDA_DRIVER NAMES cuda nvcuda
+        HINTS "${OPENMM_COLVARS_CUDA_TOOLKIT_INCLUDE_DIR}/../lib/x64"
+              "${OPENMM_COLVARS_CUDA_TOOLKIT_INCLUDE_DIR}/../lib64/stubs"
+        REQUIRED)
+    target_link_libraries(OpenMMColvars PRIVATE "${OPENMM_CUDA_LIBRARY}" "${OPENMM_COLVARS_CUDA_DRIVER}")
 endif()
 
 target_compile_definitions(OpenMMColvars

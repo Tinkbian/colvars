@@ -219,3 +219,109 @@ def test_amber_table_lambda(engine):
     table.setEnergyFunction(table.getEnergyFunction() + "extra=0;")
     with pytest.raises(NotImplementedError):
         prepare_lambda_abf_system(system, config)
+
+
+def test_sparse_reordered_atoms_and_box_offsets(engine, tmp_path):
+    """Non-contiguous atom IDs, shared atoms, reordering, and setPositions."""
+    n = 257
+    system = mm.System()
+    box = np.array([[6., 0., 0.], [.45, 5.75, 0.], [.15, .2, 5.5]])
+    system.setDefaultPeriodicBoxVectors(*[mm.Vec3(*v) for v in box])
+    nb = mm.NonbondedForce()
+    nb.setNonbondedMethod(mm.NonbondedForce.CutoffPeriodic)
+    nb.setCutoffDistance(.9)
+    nb.setUseDispersionCorrection(False)
+    for _ in range(n):
+        system.addParticle(12.)
+        nb.addParticle(.001, .2, .001)
+    system.addForce(nb)
+    pairs = [(251, 2), (17, 251)]
+    text = "units gromacs\ncolvarsTrajFrequency 0\ncolvarsRestartFrequency 0\n"
+    for i, (a, b) in enumerate(pairs):
+        text += f"""
+colvar {{
+ name sep{i}
+ width 1
+ distance {{
+  forceNoPBC yes
+  group1 {{ atomNumbers {a+1} }}
+  group2 {{ atomNumbers {b+1} }}
+ }}
+}}
+harmonic {{
+ colvars sep{i}
+ centers 0.3
+ forceConstant 2
+}}
+"""
+    cv = ColvarsForce.fromConfigString(text, str(tmp_path/"sparse"))
+    cv.setAlchemyEnabled(False)
+    cv.setForceGroup(30)
+    system.addForce(cv)
+    ig = mm.VerletIntegrator(.0002)
+    ctx = mm.Context(system, ig, mm.Platform.getPlatformByName(engine.platform), engine.properties)
+    ctx.setVelocities(np.zeros((n, 3)))
+    grid = np.indices((7, 7, 7)).reshape(3, -1).T[:n]
+    xyz = (grid+.25) @ box / 7
+    for offset in (box[1]-box[2], np.zeros(3)):
+        pose = xyz.copy()
+        pose[251] += offset
+        ctx.setPositions(pose)
+        for steps in (0, 120):
+            if steps:
+                ig.step(steps)
+            state = ctx.getState(getPositions=True, getForces=True, getEnergy=True, groups={30})
+            pos = state.getPositions(asNumpy=True).value_in_unit(unit.nanometer)
+            expected = np.zeros_like(pos)
+            energy = 0.
+            for a, b in pairs:
+                dx = pos[b]-pos[a]
+                r = np.sqrt(np.sum(dx**2))
+                energy += (r-.3)**2
+                f = 2*(r-.3)*dx/r
+                expected[a] += f
+                expected[b] -= f
+            assert state.getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole) == pytest.approx(
+                energy, abs=engine.tolerances[1], rel=0)
+            np.testing.assert_allclose(state.getForces(asNumpy=True).value_in_unit(
+                unit.kilojoule_per_mole/unit.nanometer), expected, atol=engine.tolerances[2], rtol=0)
+
+
+def test_lambda_only_without_colvars_atoms(engine, tmp_path):
+    """The water leg has no geometry and must still capture dU/dlambda."""
+    text = """
+units gromacs
+colvarsTrajFrequency 1
+colvarsRestartFrequency 2
+colvar {
+ name l
+ lowerBoundary 0
+ upperBoundary 1
+ outputTotalForce on
+ alchLambda {}
+}
+"""
+    prefix = tmp_path/"noatoms"
+    cv = ColvarsForce.fromConfigString(text, str(prefix), "lambda")
+    cv.setAlchemyEnabled(True)
+    system = mm.System()
+    system.addParticle(12.)
+    system.addParticle(12.)
+    f = mm.CustomBondForce("4*lambda*r")
+    f.addGlobalParameter("lambda", 0.)
+    f.addEnergyParameterDerivative("lambda")
+    f.addBond(0, 1, [])
+    system.addForce(f)
+    system.addForce(cv)
+    ig = mm.VerletIntegrator(.001)
+    ctx = mm.Context(system, ig, mm.Platform.getPlatformByName(engine.platform), engine.properties)
+    ctx.setPositions([[0., 0., 0.], [.5, 0., 0.]])
+    for i, lam in enumerate([.25, .5, .75]):
+        ctx.setStepCount(i)
+        ctx.setParameter("lambda", lam)
+        en = ctx.getState(getEnergy=True, getForces=True)
+        assert en.getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole) == pytest.approx(2*lam)
+    del ctx
+    x = np.loadtxt(str(prefix)+".colvars.traj")
+    np.testing.assert_allclose(x[:, 1], [.25, .5, .75], atol=1.e-7, rtol=0)
+    np.testing.assert_allclose(x[1:, 2], -2., atol=engine.tolerances[2], rtol=0)

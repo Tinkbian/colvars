@@ -89,8 +89,12 @@ public:
                                      std::vector<const colvarvalue*> const& cvcs,
                                      std::vector<cvm::matrix2d<cvm::real>>& gradient) override;
 
-    int updateInput(ContextImpl& context, const std::vector<Vec3>& positions);
-    double calculate(ContextImpl& context, const std::vector<Vec3>& positions);
+    // CUDA gathers totals in proxy order, xyz triples, before adding bias.
+    // A null pointer uses OpenMM's regular total force retrieval.
+    int updateInput(ContextImpl& context, const std::vector<Vec3>& positions,
+                    const double* selectedTotals = nullptr, const double* lambdaDerivative = nullptr);
+    double calculate(ContextImpl& context, const std::vector<Vec3>& positions,
+                     const double* selectedTotals = nullptr, const double* lambdaDerivative = nullptr);
     void addForcesToOpenMM(std::vector<Vec3>& forces) const;
 
     double biasEnergy() const;
@@ -129,7 +133,7 @@ private:
     void invalidateCache();
     void updateColvarsStep(ContextImpl& context);
     void updatePositions(const std::vector<Vec3>& positions);
-    void updateTotalForces(ContextImpl& context);
+    void updateTotalForces(ContextImpl& context, const double* selectedTotals);
     bool inferTotalForcesSameStep() const;
     void clearPreviousOpenMMForces(std::vector<Vec3>& forces) const;
     void captureLambdaDerivative(ContextImpl& context);
